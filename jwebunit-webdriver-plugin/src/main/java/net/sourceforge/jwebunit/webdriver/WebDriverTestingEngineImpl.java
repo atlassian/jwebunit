@@ -18,8 +18,16 @@
  */
 package net.sourceforge.jwebunit.webdriver;
 
+import com.gargoylesoftware.htmlunit.AlertHandler;
+import com.gargoylesoftware.htmlunit.BrowserVersion;
+import com.gargoylesoftware.htmlunit.ConfirmHandler;
+import com.gargoylesoftware.htmlunit.Page;
+import com.gargoylesoftware.htmlunit.PromptHandler;
 import com.gargoylesoftware.htmlunit.WebClient;
 import com.gargoylesoftware.htmlunit.WebResponse;
+import com.gargoylesoftware.htmlunit.html.DomComment;
+import com.gargoylesoftware.htmlunit.html.DomNode;
+import com.gargoylesoftware.htmlunit.html.HtmlPage;
 import net.lightbody.bmp.core.har.Har;
 import net.lightbody.bmp.proxy.LegacyProxyServer;
 import net.lightbody.bmp.proxy.ProxyServer;
@@ -35,6 +43,9 @@ import net.sourceforge.jwebunit.exception.ExpectedJavascriptAlertException;
 import net.sourceforge.jwebunit.exception.ExpectedJavascriptConfirmException;
 import net.sourceforge.jwebunit.exception.ExpectedJavascriptPromptException;
 import net.sourceforge.jwebunit.exception.TestingEngineResponseException;
+import net.sourceforge.jwebunit.exception.UnexpectedJavascriptAlertException;
+import net.sourceforge.jwebunit.exception.UnexpectedJavascriptConfirmException;
+import net.sourceforge.jwebunit.exception.UnexpectedJavascriptPromptException;
 import net.sourceforge.jwebunit.html.Cell;
 import net.sourceforge.jwebunit.html.Row;
 import net.sourceforge.jwebunit.html.Table;
@@ -51,11 +62,7 @@ import org.openqa.selenium.JavascriptExecutor;
 import org.openqa.selenium.NoSuchElementException;
 import org.openqa.selenium.NoSuchWindowException;
 import org.openqa.selenium.Proxy;
-import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WebElement;
-import org.openqa.selenium.htmlunit.HtmlUnitDriver;
-import org.openqa.selenium.remote.CapabilityType;
-import org.openqa.selenium.remote.DesiredCapabilities;
 import org.openqa.selenium.support.ui.Select;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -65,6 +72,7 @@ import java.io.InputStream;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.LinkedList;
@@ -87,7 +95,7 @@ public class WebDriverTestingEngineImpl implements ITestingEngine {
    */
   private final Logger logger = LoggerFactory.getLogger(WebDriverTestingEngineImpl.class);
   private LegacyProxyServer proxyServer;
-  private WebDriver driver;
+  private JWebUnitHtmlUnitDriver driver;
   private TestContext testContext;
   private static final int TRY_COUNT = 50;
   private static final int DEFAULT_PORT = 8183;
@@ -102,6 +110,13 @@ public class WebDriverTestingEngineImpl implements ITestingEngine {
    * Is Javascript enabled.
    */
   private boolean jsEnabled = true;
+  /**
+   * Request timeout in milliseconds. 0 means no timeout.
+   */
+  private int timeout = 0;
+  private final List<JavascriptAlert> expectedJavascriptAlerts = new LinkedList<JavascriptAlert>();
+  private final List<JavascriptConfirm> expectedJavascriptConfirms = new LinkedList<JavascriptConfirm>();
+  private final List<JavascriptPrompt> expectedJavascriptPrompts = new LinkedList<JavascriptPrompt>();
 
   public WebDriverTestingEngineImpl() {
   }
@@ -111,39 +126,77 @@ public class WebDriverTestingEngineImpl implements ITestingEngine {
     // start the proxy
     Proxy proxy = startBrowserMobProxy();
 
-    DesiredCapabilities capabilities = new DesiredCapabilities();
-    capabilities.setCapability(CapabilityType.PROXY, proxy);
-    capabilities.setCapability(CapabilityType.SUPPORTS_JAVASCRIPT, jsEnabled);
-    capabilities.setBrowserName("htmlunit");
-    capabilities.setVersion("firefox");
+    BrowserVersion browserVersion = BrowserVersion.FIREFOX_38.clone();
+    if (StringUtils.isNotBlank(aTestContext.getUserAgent())) {
+      // Makes navigator.userAgent match the header sent to the server
+      browserVersion.setUserAgent(aTestContext.getUserAgent());
+    }
+    driver = new JWebUnitHtmlUnitDriver(browserVersion);
+    driver.setJavascriptEnabled(jsEnabled);
+    driver.setProxySettings(proxy);
 
-    driver = new HtmlUnitDriver(capabilities);
+    WebClient webClient = driver.webClient();
+    webClient.getOptions().setTimeout(timeout);
+    installJavascriptDialogHandlers(webClient);
 
     // Reset form
     formIdent = null;
 
-    // Deal with cookies
+    // WebDriver only accepts cookies for the domain of the current page, so seed HtmlUnit directly
+    // to have them sent with the very first request.
     for (javax.servlet.http.Cookie c : aTestContext.getCookies()) {
-      // FIXME Hack for BrowserMob
-      String domain = c.getDomain();
-      if ("localhost".equals(domain)) {
-        domain = null;
-      }
-      if ("".equals(domain)) {
-        domain = null;
-      }
       Date expiry = null;
-      if (c.getMaxAge() != -1) {
+      if (c.getMaxAge() >= 0) {
         Calendar cal = Calendar.getInstance();
         cal.add(Calendar.SECOND, c.getMaxAge());
         expiry = cal.getTime();
       }
-      driver.manage().addCookie(
-        new org.openqa.selenium.Cookie(c
-          .getName(), c.getValue(), domain, c.getPath() != null ? c
-          .getPath() : "", expiry, c.getSecure()));
+      webClient.getCookieManager().addCookie(
+        new com.gargoylesoftware.htmlunit.util.Cookie(c.getDomain() != null ? c.getDomain() : "",
+          c.getName(), c.getValue(), c.getPath() != null ? c.getPath() : "/", expiry, c.getSecure()));
     }
     gotoPage(aInitialURL);
+  }
+
+  private void installJavascriptDialogHandlers(WebClient webClient) {
+    webClient.setAlertHandler(new AlertHandler() {
+      @Override
+      public void handleAlert(Page page, String msg) {
+        if (expectedJavascriptAlerts.isEmpty()) {
+          throw new UnexpectedJavascriptAlertException(msg);
+        }
+        JavascriptAlert expected = expectedJavascriptAlerts.remove(0);
+        if (!msg.equals(expected.getMessage())) {
+          throw new UnexpectedJavascriptAlertException(msg);
+        }
+      }
+    });
+    webClient.setConfirmHandler(new ConfirmHandler() {
+      @Override
+      public boolean handleConfirm(Page page, String msg) {
+        if (expectedJavascriptConfirms.isEmpty()) {
+          throw new UnexpectedJavascriptConfirmException(msg);
+        }
+        JavascriptConfirm expected = expectedJavascriptConfirms.remove(0);
+        if (!msg.equals(expected.getMessage())) {
+          throw new UnexpectedJavascriptConfirmException(msg);
+        }
+        return expected.getAction();
+      }
+    });
+    webClient.setPromptHandler(new PromptHandler() {
+      @Override
+      public String handlePrompt(Page page, String msg) {
+        if (expectedJavascriptPrompts.isEmpty()) {
+          throw new UnexpectedJavascriptPromptException(msg);
+        }
+        JavascriptPrompt expected = expectedJavascriptPrompts.remove(0);
+        if (!msg.equals(expected.getMessage())) {
+          throw new UnexpectedJavascriptPromptException(msg);
+        }
+        return expected.getInput();
+      }
+    });
   }
 
   private Proxy startBrowserMobProxy() {
@@ -220,12 +273,27 @@ public class WebDriverTestingEngineImpl implements ITestingEngine {
         throw new RuntimeException("Error while stopping proxy", e);
       }
     }
+    // Report (and reset) expected dialogs that never appeared
+    if (!expectedJavascriptAlerts.isEmpty()) {
+      String message = expectedJavascriptAlerts.get(0).getMessage();
+      expectedJavascriptAlerts.clear();
+      throw new ExpectedJavascriptAlertException(message);
+    }
+    if (!expectedJavascriptConfirms.isEmpty()) {
+      String message = expectedJavascriptConfirms.get(0).getMessage();
+      expectedJavascriptConfirms.clear();
+      throw new ExpectedJavascriptConfirmException(message);
+    }
+    if (!expectedJavascriptPrompts.isEmpty()) {
+      String message = expectedJavascriptPrompts.get(0).getMessage();
+      expectedJavascriptPrompts.clear();
+      throw new ExpectedJavascriptPromptException(message);
+    }
   }
 
   public void gotoPage(URL url) throws TestingEngineResponseException {
     formIdent = null;
-    // Big hack for browsermob
-    String urlStr = url.toString().replace("http://localhost", "http://127.0.0.1");
+    String urlStr = url.toString();
     driver.get(urlStr);
     throwFailingHttpStatusCodeExceptionIfNecessary(
       getServerResponseCode(), urlStr);
@@ -247,8 +315,8 @@ public class WebDriverTestingEngineImpl implements ITestingEngine {
   public void setScriptingEnabled(boolean value) {
     // This variable is used to set Javascript before wc is instancied
     jsEnabled = value;
-    if (driver != null && driver instanceof HtmlUnitDriver) {
-      ((HtmlUnitDriver) driver).setJavascriptEnabled(value);
+    if (driver != null) {
+      driver.setJavascriptEnabled(value);
     }
   }
 
@@ -816,6 +884,11 @@ public class WebDriverTestingEngineImpl implements ITestingEngine {
 
   public InputStream getInputStream() {
     try {
+      // The proxy response entity has already been consumed by the proxy, so read what HtmlUnit downloaded
+      Page page = driver.currentPage();
+      if (page != null) {
+        return page.getWebResponse().getContentAsStream();
+      }
       return response.getRawResponse().getEntity().getContent();
     } catch (Exception e) {
       throw new TestingEngineResponseException(e);
@@ -1022,15 +1095,24 @@ public class WebDriverTestingEngineImpl implements ITestingEngine {
   }
 
   public void setExpectedJavaScriptAlert(JavascriptAlert[] alerts) throws ExpectedJavascriptAlertException {
-    throw new UnsupportedOperationException("Not supported yet.");
+    if (!expectedJavascriptAlerts.isEmpty()) {
+      throw new ExpectedJavascriptAlertException(expectedJavascriptAlerts.get(0).getMessage());
+    }
+    expectedJavascriptAlerts.addAll(Arrays.asList(alerts));
   }
 
   public void setExpectedJavaScriptConfirm(JavascriptConfirm[] confirms) throws ExpectedJavascriptConfirmException {
-    throw new UnsupportedOperationException("Not supported yet.");
+    if (!expectedJavascriptConfirms.isEmpty()) {
+      throw new ExpectedJavascriptConfirmException(expectedJavascriptConfirms.get(0).getMessage());
+    }
+    expectedJavascriptConfirms.addAll(Arrays.asList(confirms));
   }
 
   public void setExpectedJavaScriptPrompt(JavascriptPrompt[] prompts) throws ExpectedJavascriptPromptException {
-    throw new UnsupportedOperationException("Not supported yet.");
+    if (!expectedJavascriptPrompts.isEmpty()) {
+      throw new ExpectedJavascriptPromptException(expectedJavascriptPrompts.get(0).getMessage());
+    }
+    expectedJavascriptPrompts.addAll(Arrays.asList(prompts));
   }
 
   public IElement getElementByXPath(String xpath) {
@@ -1079,11 +1161,28 @@ public class WebDriverTestingEngineImpl implements ITestingEngine {
   }
 
   public List<String> getComments() {
-    throw new UnsupportedOperationException("Not supported yet.");
+    List<String> comments = new ArrayList<String>();
+    Page page = driver.currentPage();
+    if (page instanceof HtmlPage) {
+      collectComments(comments, (HtmlPage) page);
+    }
+    return comments;
+  }
+
+  private void collectComments(List<String> comments, DomNode node) {
+    for (DomNode child : node.getChildren()) {
+      if (child instanceof DomComment) {
+        comments.add(((DomComment) child).getData().trim());
+      }
+      collectComments(comments, child);
+    }
   }
 
   public void setTimeout(int milliseconds) {
-    throw new UnsupportedOperationException("Not supported yet.");
+    timeout = milliseconds;
+    if (driver != null) {
+      driver.webClient().getOptions().setTimeout(milliseconds);
+    }
   }
 
   public List<HttpHeader> getResponseHeaders() {
