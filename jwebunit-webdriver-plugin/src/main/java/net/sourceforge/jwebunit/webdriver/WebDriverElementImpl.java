@@ -148,7 +148,9 @@ public class WebDriverElementImpl implements IElement {
      */
     public void setAttribute(String name, String value) {
         if ("value".equals(name) && "input".equals(element.getTagName())) {
-            // for inputs, we want to run any onChange code if the value changes
+            // for inputs, we want to run any onChange code if the value changes;
+            // sendKeys appends, so clear the current value first
+            element.clear();
             element.sendKeys(value);
         } else {
             ((JavascriptExecutor) driver).executeScript("return arguments[0].setAttribute(arguments[1], arguments[2]);", element, name, value);
